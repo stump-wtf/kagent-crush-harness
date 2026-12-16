@@ -1,0 +1,6 @@
+/kagent-crush-harness
+/bin/
+/dist/
+.env
+# Agent worktrees (Claude Code); must never be visible to git or the build.
+.claude/worktrees/

@@ -1,0 +1,52 @@
+# ci
+#
+# The pull request gate: `ci / lint` and `ci / test`, both required by branch
+# protection (with `secret-scan / gitleaks` from gitleaks.yaml). Each job runs
+# the Makefile target of the same name, so a local `make check` is this run.
+#
+# The test job installs the pinned Crush release first and sets CRUSH_LIVE, so
+# the test against a real Crush runs here and cannot quietly skip. That test
+# is the one that notices when a Crush release changes what `crush server`
+# sends.
+#
+# @joestump 12/16/2026 - Added when the harness moved out of stumpcloud/docker.
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ gitea.workflow }}-${{ gitea.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: make lint
+        run: make lint
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: make crush
+        run: make crush
+      - name: make test
+        run: PATH="$PWD/bin:$PATH" CRUSH_LIVE=1 make test
