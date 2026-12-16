@@ -1,4 +1,4 @@
-module kagent-crush-harness
+module github.com/stump-wtf/kagent-crush-harness
 
 go 1.27.5
 
