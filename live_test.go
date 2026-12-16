@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -23,6 +24,19 @@ import (
 // The Crush this is written against. The image build runs this test with
 // that release on PATH; anywhere else it is skipped.
 const crushVersion = "v1.0.0"
+
+// liveDeadline is a turn's budget when the real Crush is in it: starting the
+// server, initializing its agent and its MCP clients all count. The shared
+// 20s deadline fits the fake server, which is instant; on a loaded CI runner
+// a cold Crush start took most of it, and the turn died on the deadline
+// rather than on anything Crush did wrong (run 22781).
+//
+// @joestump 12/16/2026 - Added for the import PR's first CI run.
+func liveDeadline(t *testing.T) context.Context {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	t.Cleanup(cancel)
+	return ctx
+}
 
 // standInServices is LiteLLM as far as Crush can tell: a chat API that streams
 // a canned answer, or one command to run first, and an MCP endpoint with one
@@ -225,7 +239,7 @@ func TestAgainstTheRealCrush(t *testing.T) {
 	}()
 
 	first := &recorder{}
-	outcome, err := turns.Run(deadline(t), runtime.Turn{Prompt: "Say hello."}, first)
+	outcome, err := turns.Run(liveDeadline(t), runtime.Turn{Prompt: "Say hello."}, first)
 	if err != nil || outcome.Failure != nil {
 		t.Fatalf("first turn: %+v, %v", outcome, err)
 	}
@@ -238,7 +252,7 @@ func TestAgainstTheRealCrush(t *testing.T) {
 	}
 
 	second := &recorder{}
-	outcome, err = turns.Run(deadline(t), runtime.Turn{Prompt: "USE-TOOL please.", ContinuationID: session}, second)
+	outcome, err = turns.Run(liveDeadline(t), runtime.Turn{Prompt: "USE-TOOL please.", ContinuationID: session}, second)
 	if err != nil || outcome.Failure != nil {
 		t.Fatalf("second turn: %+v, %v", outcome, err)
 	}
