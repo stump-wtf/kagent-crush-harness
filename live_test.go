@@ -44,6 +44,7 @@ func liveDeadline(t *testing.T) context.Context {
 type standInServices struct {
 	mu       sync.Mutex
 	chatAuth []string
+	affinity []string
 	mcpAuth  []string
 	systems  []string
 	tools    []string
@@ -71,6 +72,7 @@ func (s *standInServices) handler(t *testing.T) http.Handler {
 		last, user := "", ""
 		s.mu.Lock()
 		s.chatAuth = append(s.chatAuth, r.Header.Get("Authorization"))
+		s.affinity = append(s.affinity, r.Header.Get("X-Litellm-Session-Id"))
 		for _, message := range body.Messages {
 			content, _ := json.Marshal(message.Content)
 			if message.Role == "system" {
@@ -176,7 +178,7 @@ func (s *standInServices) handler(t *testing.T) http.Handler {
 }
 
 // The real Crush, started and driven exactly as it is in a sandbox, against a
-// stand-in for LiteLLM. The fake server in runner_test.go can only be as right
+// stand-in for an OpenAI-compatible API. The fake server in runner_test.go can only be as right
 // as the person who wrote it; this is what shows that Crush itself takes the
 // config written for it, sends the stand-in key where Substrate can swap it,
 // is given its MCP tools, the Agent's instruction and a plugin's skills, and
@@ -189,6 +191,15 @@ func TestAgainstTheRealCrush(t *testing.T) {
 		}
 		t.Skipf("crush %s is not on PATH (%q, %v)", crushVersion, strings.TrimSpace(string(out)), err)
 	}
+	// Each provider type an OpenAI ModelConfig can be given, as far as a
+	// stand-in can play it. openai is OpenAI's Responses API, which the
+	// stand-in does not serve.
+	for _, providerType := range []string{"openai-compat", "litellm"} {
+		t.Run(providerType, func(t *testing.T) { againstTheRealCrush(t, providerType) })
+	}
+}
+
+func againstTheRealCrush(t *testing.T, providerType string) {
 	services := &standInServices{}
 	stand := httptest.NewServer(services.handler(t))
 	defer stand.Close()
@@ -222,7 +233,7 @@ func TestAgainstTheRealCrush(t *testing.T) {
 			Source: &configv1.ADKPluginSource{Source: &configv1.ADKPluginSource_Directory{Directory: plugin}},
 		}}},
 	}
-	getenv := env(map[string]string{keyEnv: standIn, contextWindowEnv: "491520"})
+	getenv := env(map[string]string{keyEnv: standIn, contextWindowEnv: "491520", providerTypeEnv: providerType})
 	// As a sandbox has it: the key variable holds the stand-in, and nothing
 	// of the machine running the test leaks in but PATH.
 	environment := []string{"PATH=" + os.Getenv("PATH"), keyEnv + "=" + standIn, "HOME=" + filepath.Join(data, "home")}
@@ -283,6 +294,12 @@ func TestAgainstTheRealCrush(t *testing.T) {
 	}
 	if len(services.mcpAuth) == 0 {
 		t.Fatalf("Crush never called the MCP endpoint")
+	}
+	// LiteLLM's session header goes to LiteLLM and to nothing else.
+	for _, sent := range services.affinity {
+		if (sent != "") != (providerType == "litellm") {
+			t.Fatalf("as %s, a model request carried x-litellm-session-id %q", providerType, sent)
+		}
 	}
 	systems := strings.Join(services.systems, "\n")
 	if !strings.Contains(systems, "$HOME-$(id)-quokka") {

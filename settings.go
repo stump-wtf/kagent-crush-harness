@@ -8,7 +8,16 @@
 // OPENAI_API_KEY holds, and in a sandbox that is the stand-in kagent puts
 // there. Substrate swaps in the real value after the request has left.
 //
+// Two things the Agent cannot say are the Harness's to set, in its env:
+// which of Crush's provider types speaks to the model (CRUSH_PROVIDER_TYPE),
+// and anything else Crush should be told (CRUSH_CONFIG_OVERLAY, a JSON object
+// laid over the file this writes).
+//
 // @joestump 12/15/2026 - Added.
+//
+// @joestump 12/16/2026 - The provider type and the attribution settings are
+// the operator's now. They were LiteLLM and "no attribution", which suited
+// the one deployment this was written for and nobody else.
 package main
 
 import (
@@ -18,6 +27,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -25,15 +35,27 @@ import (
 )
 
 const (
-	// The one provider Crush gets, and the name its model goes by.
-	providerName = "litellm"
 	// kagent puts a model's key here for an OpenAI-compatible ModelConfig.
 	keyEnv = "OPENAI_API_KEY"
 	// The model's context window, in tokens. kagent's ModelConfig has no
 	// field for it, and Crush never compacts a model whose window it does
 	// not know.
 	contextWindowEnv = "CRUSH_CONTEXT_WINDOW"
+	// Which of Crush's provider types speaks to the model; see
+	// providerTypes.
+	providerTypeEnv = "CRUSH_PROVIDER_TYPE"
+	// A JSON object laid over the config this writes: objects are merged
+	// key by key, anything else replaces what was there.
+	configOverlayEnv = "CRUSH_CONFIG_OVERLAY"
 )
+
+// providerTypes are the provider types an OpenAI ModelConfig can be. kagent's
+// is a base URL and a key, so the default is Crush's plain chat completions
+// client. litellm is the same API with LiteLLM's extras, and openai is
+// OpenAI's own Responses API, for a base URL that serves it.
+var providerTypes = []string{"openai-compat", "litellm", "openai"}
+
+const defaultProviderType = "openai-compat"
 
 type mcpServer struct {
 	Name    string
@@ -46,10 +68,12 @@ type mcpServer struct {
 type settings struct {
 	Model         string
 	BaseURL       string
+	ProviderType  string
 	Instruction   string
 	ContextWindow int64
 	MCP           []mcpServer
 	SkillsPaths   []string
+	Overlay       map[string]any
 }
 
 var notNameSafe = regexp.MustCompile(`[^a-z0-9]+`)
@@ -69,7 +93,19 @@ func settingsFrom(agent *configv1.ADKAgentConfig, getenv func(string) string) (s
 		// and Substrate fills a header that is there but never adds one.
 		return settings{}, fmt.Errorf("%s is empty: the ModelConfig needs an apiKeySecret", keyEnv)
 	}
-	result := settings{Model: model.GetModel(), BaseURL: model.GetOpenai().GetBaseUrl(), Instruction: agent.GetInstruction()}
+	result := settings{Model: model.GetModel(), BaseURL: model.GetOpenai().GetBaseUrl(), ProviderType: defaultProviderType, Instruction: agent.GetInstruction()}
+	if raw := getenv(providerTypeEnv); raw != "" {
+		if !slices.Contains(providerTypes, raw) {
+			return settings{}, fmt.Errorf("%s must be one of %s, got %q", providerTypeEnv, strings.Join(providerTypes, ", "), raw)
+		}
+		result.ProviderType = raw
+	}
+	if raw := getenv(configOverlayEnv); strings.TrimSpace(raw) != "" {
+		// Unmarshalling into a map refuses anything but an object.
+		if err := json.Unmarshal([]byte(raw), &result.Overlay); err != nil {
+			return settings{}, fmt.Errorf("%s must be a JSON object: %w", configOverlayEnv, err)
+		}
+	}
 	if raw := getenv(contextWindowEnv); raw != "" {
 		window, err := strconv.ParseInt(raw, 10, 64)
 		if err != nil || window <= 0 {
@@ -110,43 +146,60 @@ func settingsFrom(agent *configv1.ADKAgentConfig, getenv func(string) string) (s
 	return result, nil
 }
 
-// crushConfig is the whole of Crush's config file.
-func (s settings) crushConfig() map[string]any {
+// providerID names the one provider Crush gets. A LiteLLM deployment keeps
+// the name it had before the type was a choice, so a conversation already
+// running in a sandbox goes on with the provider it started with.
+func (s settings) providerID() string {
+	if s.ProviderType == "litellm" {
+		return "litellm"
+	}
+	return "kagent"
+}
+
+// crushConfig is the whole of Crush's config file. instruction is the file
+// holding the Agent's instruction, or "" when it has none.
+func (s settings) crushConfig(instruction string) map[string]any {
 	model := map[string]any{"id": s.Model, "name": s.Model}
 	if s.ContextWindow > 0 {
 		model["context_window"] = s.ContextWindow
 	}
 	provider := map[string]any{
-		"type":     "litellm",
-		"name":     "LiteLLM",
+		"type":     s.ProviderType,
+		"name":     s.providerID(),
 		"base_url": s.BaseURL,
 		// Crush reads the variable when it starts. The value never
 		// lands in this file.
 		"api_key": "$" + keyEnv,
 		// The key allows the models it allows; asking for the list
 		// would only add what it cannot call.
-		"discover_models":         false,
-		"session_affinity_header": "x-litellm-session-id",
-		"models":                  []any{model},
+		"discover_models": false,
+		"models":          []any{model},
 	}
-	selected := map[string]any{"model": s.Model, "provider": providerName}
+	if s.ProviderType == "litellm" {
+		// LiteLLM routes a session's requests to the same deployment
+		// when they carry this header, which keeps its prompt cache warm.
+		provider["session_affinity_header"] = "x-litellm-session-id"
+	}
+	selected := map[string]any{"model": s.Model, "provider": s.providerID()}
+	options := map[string]any{
+		"disable_default_providers":    true,
+		"disable_provider_auto_update": true,
+		"disable_metrics":              true,
+		// Crush gives up on a model that sends nothing for 60s. A
+		// local model's first answer to a long prompt takes longer.
+		"request_timeout": 300,
+		"skills_paths":    append([]string{}, s.SkillsPaths...),
+	}
+	if instruction != "" {
+		options["global_context_paths"] = []string{instruction}
+	}
 	config := map[string]any{
 		"$schema":   "https://charm.land/crush.json",
-		"providers": map[string]any{providerName: provider},
+		"providers": map[string]any{s.providerID(): provider},
 		// Crush sends titles and summaries to a second, smaller model. A
 		// key for one model has one model, so both names point at it.
-		"models": map[string]any{"large": selected, "small": selected},
-		"options": map[string]any{
-			"disable_default_providers":    true,
-			"disable_provider_auto_update": true,
-			"disable_metrics":              true,
-			// Crush gives up on a model that sends nothing for 60s. A
-			// local model's first answer to a long prompt takes longer.
-			"request_timeout": 300,
-			"skills_paths":    append([]string{}, s.SkillsPaths...),
-			// Joe's rule: no tool signs his commits or pull requests.
-			"attribution": map[string]any{"trailer_style": "none", "generated_with": false},
-		},
+		"models":  map[string]any{"large": selected, "small": selected},
+		"options": options,
 	}
 	if len(s.MCP) > 0 {
 		servers := map[string]any{}
@@ -162,7 +215,22 @@ func (s settings) crushConfig() map[string]any {
 		}
 		config["mcp"] = servers
 	}
-	return config
+	return overlay(config, s.Overlay)
+}
+
+// overlay lays over on base: where both hold an object at the same key the
+// two are merged, and anything else in over replaces what base had.
+func overlay(base, over map[string]any) map[string]any {
+	for key, value := range over {
+		if next, ok := value.(map[string]any); ok {
+			if current, ok := base[key].(map[string]any); ok {
+				base[key] = overlay(current, next)
+				continue
+			}
+		}
+		base[key] = value
+	}
+	return base
 }
 
 // write puts the config file and the instruction where Crush is told to look.
@@ -172,15 +240,14 @@ func (s settings) write(configDir string) error {
 	if err := os.MkdirAll(configDir, 0o700); err != nil {
 		return fmt.Errorf("create Crush's config directory: %w", err)
 	}
-	config := s.crushConfig()
+	instruction := ""
 	if strings.TrimSpace(s.Instruction) != "" {
-		instruction := filepath.Join(configDir, "AGENT.md")
+		instruction = filepath.Join(configDir, "AGENT.md")
 		if err := writePrivate(instruction, []byte(s.Instruction+"\n")); err != nil {
 			return err
 		}
-		config["options"].(map[string]any)["global_context_paths"] = []string{instruction}
 	}
-	encoded, err := json.MarshalIndent(config, "", "  ")
+	encoded, err := json.MarshalIndent(s.crushConfig(instruction), "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode Crush's config: %w", err)
 	}

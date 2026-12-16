@@ -13,16 +13,15 @@ the plugin fetch and the continuation store. What lives here is the Crush side.
 
 ## Status
 
-Early, and built for one deployment first. It is tested against kagent 1.0.2 and Crush 1.0.0, and
-it runs one agent today, on an OpenAI-compatible model served through LiteLLM. Its current limits:
+Early. It is tested against kagent 1.0.2 and Crush 1.0.0, and it runs one agent in production
+today, on an OpenAI-compatible model served through LiteLLM. Its current limits:
 
 - **Model.** The `Agent`'s `ModelConfig` must use the OpenAI provider with `openAI.baseUrl` and an
-  `apiKeySecret`. Crush is configured with its LiteLLM provider type.
+  `apiKeySecret`: any chat completions API at a base URL. Anthropic and the other kagent providers
+  aren't supported yet.
 - **Nobody approves anything.** Crush's permission prompts are approved and the questions its agent
   would ask a person are dismissed, as `crush run` does. The sandbox and its egress rules are what
   contain the agent.
-- **Context window.** kagent's `ModelConfig` has no field for it, so set `CRUSH_CONTEXT_WINDOW` (in
-  tokens) in the `Harness`'s `env`. Without it Crush can't tell when to summarize a conversation.
 - **Skills, not plugins.** The `skills/` folder of each plugin on the `Agent` is passed to Crush.
   Commands, hooks and agents in a plugin are ignored.
 - **Crush starts on the first message**, not with the sandbox. While kagent builds the snapshot that
@@ -31,6 +30,27 @@ it runs one agent today, on an OpenAI-compatible model served through LiteLLM. I
 
 There's no published image yet. The binary needs `crush` on `PATH` and runs as the image's
 `command`.
+
+## Configuration
+
+The `Agent` supplies the model, its instruction, its MCP servers and its plugins. The rest is set in
+the `Harness`'s `env`:
+
+| Variable | Default | What it does |
+|---|---|---|
+| `CRUSH_PROVIDER_TYPE` | `openai-compat` | Which Crush provider type talks to the model: `openai-compat` for any chat completions API, `litellm` for a LiteLLM proxy (adds LiteLLM's session-affinity header), `openai` for OpenAI's Responses API. |
+| `CRUSH_CONTEXT_WINDOW` | unset | The model's context window in tokens. kagent's `ModelConfig` has no field for it, and without it Crush can't tell when to summarize a conversation. |
+| `CRUSH_CONFIG_OVERLAY` | unset | A JSON object merged over the `crush.json` the harness writes. Objects merge key by key, and any other value replaces what was there. Crush expands `$VAR` and `$(command)` in its config, so treat this as code. |
+
+For example, to stop Crush adding attribution to commits:
+
+```yaml
+env:
+  - name: CRUSH_CONFIG_OVERLAY
+    value: '{"options": {"attribution": {"trailer_style": "none", "generated_with": false}}}'
+```
+
+kagent itself sets about a dozen variables in the sandbox, and Substrate allows 32 in all.
 
 ## How a turn works
 
